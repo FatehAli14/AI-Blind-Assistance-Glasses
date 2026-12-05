@@ -1,0 +1,259 @@
+import cv2
+import time
+import requests
+import base64
+import threading
+import subprocess
+import atexit
+import numpy as np
+
+# =========================
+# CONFIGURATION
+# =========================
+ESP32_IP = "10.62.252.95"  
+ESP32_STREAM_URL = f"http://{ESP32_IP}:81/stream"  
+
+ROBOFLOW_API_KEY = "J8QZgGSLf9Akt8AD8hdR"
+# Back to the real, working COCO server model
+ROBOFLOW_URL = f"https://detect.roboflow.com/coco/3?api_key={ROBOFLOW_API_KEY}&confidence=40"
+
+SPEECH_COOLDOWN_SEC = 2.5
+
+# SMART API FILTER: Overrides the server. Stops purses from being called phones.
+STRICT_CLASS_MIN_CONF = {
+    "cell phone": 65,  # Requires very high confidence to announce a phone
+    "person": 55,
+    "cat": 60,
+    "dog": 60,
+    "teddy bear": 55
+}
+
+KNOWN_HEIGHTS_CM = {
+    "person": 170, "car": 150, "cat": 25, "dog": 55, "backpack": 50, 
+    "umbrella": 80, "handbag": 35, "suitcase": 60, "bottle": 25, 
+    "wine glass": 18, "cup": 12, "chair": 90, "couch": 85, "bed": 65, 
+    "dining table": 75, "tv": 55, "laptop": 30, "cell phone": 15, 
+    "refrigerator": 170, "book": 25, "clock": 30, "vase": 25, "remote": 15
+}
+FOCAL_LENGTH = 600
+
+# =========================
+# SHARED STATE
+# =========================
+frame_lock = threading.Lock()
+stop_threads = False
+
+latest_detections = []
+latest_api_frame = None
+
+active_speech_proc = None
+last_spoken_time = 0.0
+last_spoken_message_raw = ""
+announced_objects = set()
+object_last_seen_time = {}
+
+def cleanup_speech():
+    global active_speech_proc
+    if active_speech_proc is not None and active_speech_proc.poll() is None:
+        try:
+            active_speech_proc.terminate()
+            active_speech_proc.kill()
+        except Exception:
+            pass
+
+atexit.register(cleanup_speech)
+
+# =========================
+# SPEECH ENGINE
+# =========================
+def speak(text, wait=False, interrupt=False):
+    global active_speech_proc
+    if stop_threads: return False
+
+    if active_speech_proc is not None and active_speech_proc.poll() is None:
+        if interrupt or wait:
+            cleanup_speech()
+        else:
+            return False
+
+    print(">>> " + str(text))
+    safe_text = repr(text)
+    try:
+        active_speech_proc = subprocess.Popen([
+            "python", "-c",
+            f"import pyttsx3; e=pyttsx3.init(); e.setProperty('rate',160); e.say({safe_text}); e.runAndWait()"
+        ])
+        if wait:
+            active_speech_proc.wait()
+        return True
+    except Exception as e:
+        print("Speech Error:", e)
+        return False
+
+def get_proximity_bucket(dist_cm):
+    if not dist_cm: return "nearby"
+    dist_m = dist_cm / 100.0
+    if dist_m < 0.6: return "very close"
+    elif dist_m < 1.6: return "1 metre away"
+    elif dist_m < 2.6: return "2 metres away"
+    else: return str(round(dist_m)) + " metres away"
+
+# =========================
+# ROBOFLOW BACKGROUND THREAD
+# =========================
+def roboflow_api_thread():
+    global latest_detections, latest_api_frame
+    
+    while not stop_threads:
+        with frame_lock:
+            frame_to_send = latest_api_frame.copy() if latest_api_frame is not None else None
+            
+        if frame_to_send is not None:
+            try:
+                _, buffer = cv2.imencode('.jpg', frame_to_send)
+                img_str = base64.b64encode(buffer).decode('ascii')
+                
+                response = requests.post(
+                    ROBOFLOW_URL, 
+                    data=img_str, 
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                    timeout=3.0
+                )
+                
+                if response.status_code == 200:
+                    data = response.json()
+                    parsed_objects = []
+                    
+                    for p in data.get("predictions", []):
+                        cls = p['class'].lower()
+                        conf = int(p['confidence'] * 100)
+                        
+                        # SMART FILTER: Ignore low-confidence false positives
+                        min_req = STRICT_CLASS_MIN_CONF.get(cls, 40)
+                        if conf < min_req:
+                            continue
+                        
+                        x1 = int(p['x'] - p['width'] / 2)
+                        y1 = int(p['y'] - p['height'] / 2)
+                        x2 = int(p['x'] + p['width'] / 2)
+                        y2 = int(p['y'] + p['height'] / 2)
+                        h = p['height']
+                        
+                        dist_cm = None
+                        if cls in KNOWN_HEIGHTS_CM and h > 8:
+                            dist_cm = round((KNOWN_HEIGHTS_CM[cls] * FOCAL_LENGTH) / h)
+                            
+                        parsed_objects.append({
+                            "class": cls,
+                            "confidence": conf,
+                            "distance_cm": dist_cm,
+                            "box": (x1, y1, x2, y2)
+                        })
+                    
+                    latest_detections = parsed_objects
+            except Exception:
+                pass
+                
+        time.sleep(0.35) 
+
+# =========================
+# MAIN ESP32-CAM STREAM
+# =========================
+def main():
+    global stop_threads, latest_api_frame
+    global last_spoken_time, last_spoken_message_raw, announced_objects, object_last_seen_time
+
+    print(f"Step 1: Connecting to ESP32-CAM stream at {ESP32_STREAM_URL}...")
+    cap = cv2.VideoCapture(ESP32_STREAM_URL)
+    
+    if not cap.isOpened():
+        print("Error: Could not open the video stream.")
+        return
+        
+    print("ESP32-CAM Stream Connected Successfully!")
+
+    print("Step 2: Starting Roboflow Cloud Inference...")
+    api_thread = threading.Thread(target=roboflow_api_thread, daemon=True)
+    api_thread.start()
+
+    window_name = "Blind Assistant"
+    cv2.namedWindow(window_name, cv2.WINDOW_NORMAL)
+    cv2.resizeWindow(window_name, 800, 600)
+    
+    speak("Blind Assistant Glasses are active.", wait=True)
+    
+    print("Step 3: Streaming live video...\n")
+
+    while not stop_threads:
+        t_start = time.time()
+        
+        ret, frame = cap.read()
+        
+        if not ret or frame is None:
+            time.sleep(0.1)
+            continue
+            
+        with frame_lock:
+            latest_api_frame = frame.copy()
+
+        detected_dict = {}
+        for obj in latest_detections:
+            lbl = obj["class"]
+            if lbl not in detected_dict or obj["confidence"] > detected_dict[lbl]["confidence"]:
+                detected_dict[lbl] = obj
+
+            x1, y1, x2, y2 = obj["box"]
+            conf = obj["confidence"]
+            dist = obj["distance_cm"]
+            
+            cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 140, 255), 2)
+            tag = f"{lbl} {conf}% | {dist}cm" if dist else f"{lbl} {conf}%"
+            (tw, th), _ = cv2.getTextSize(tag, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 1)
+            cv2.rectangle(frame, (x1, max(0, y1 - th - 8)), (x1 + tw + 6, y1), (0, 140, 255), -1)
+            cv2.putText(frame, tag, (x1 + 3, max(12, y1 - 5)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1, cv2.LINE_AA)
+
+        fps = 1.0 / max(0.02, time.time() - t_start)
+        status = f"FPS: {round(fps, 1)} | Objects: {len(detected_dict)} | R to Repeat | ESC to Quit"
+        cv2.rectangle(frame, (0, frame.shape[0] - 26), (frame.shape[1], frame.shape[0]), (20, 20, 20), -1)
+        cv2.putText(frame, status, (8, frame.shape[0] - 7),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (180, 180, 180), 1, cv2.LINE_AA)
+        
+        cv2.imshow(window_name, frame)
+        
+        now = time.time()
+        current_labels = set(detected_dict.keys())
+        for lbl in current_labels: object_last_seen_time[lbl] = now
+        for lbl in list(announced_objects):
+            if lbl not in current_labels and (now - object_last_seen_time.get(lbl, 0)) > 2.0:
+                announced_objects.remove(lbl)
+
+        if detected_dict:
+            sorted_items = sorted(detected_dict.items(), key=lambda i: i[1]["distance_cm"] or 999)
+            parts = [f"{lbl} {get_proximity_bucket(info['distance_cm'])}" for lbl, info in sorted_items]
+            msg = f"I see 1 object. {parts[0]}" if len(parts) == 1 else f"I see {len(parts)} objects. {', and '.join(parts)}"
+
+            unannounced = current_labels - announced_objects
+            if unannounced:
+                if speak(msg, wait=False, interrupt=True):
+                    last_spoken_time = now
+                    last_spoken_message_raw = msg
+                    announced_objects.update(unannounced)
+            elif (now - last_spoken_time) >= SPEECH_COOLDOWN_SEC:
+                if speak(msg, wait=False, interrupt=False):
+                    last_spoken_time = now
+                    last_spoken_message_raw = msg
+
+        key = cv2.waitKey(20) & 0xFF
+        if key == 27:
+            stop_threads = True
+            break
+        elif key == ord('r') or key == ord('R'):
+            if last_spoken_message_raw:
+                speak("Repeating. " + last_spoken_message_raw, wait=False, interrupt=True)
+
+    cap.release()
+    cv2.destroyAllWindows()
+
+if __name__ == "__main__":
+    main()
