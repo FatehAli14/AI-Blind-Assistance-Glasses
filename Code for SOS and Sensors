@@ -1,0 +1,237 @@
+#include <WiFi.h>
+#include <WebServer.h>
+
+// WiFi credentials
+const char* ssid = "MakerSpace";
+const char* password = "password";
+
+// Pin connections
+#define SOS_BUTTON 25
+#define TRIG 5
+#define ECHO 18
+#define BUZZER 26
+
+WebServer server(80);
+
+// SOS variables
+bool sosPending = false;
+bool lastButtonState = HIGH;
+unsigned long lastPressTime = 0;
+
+// Ultrasonic variables
+float distance = -1.0;
+unsigned long lastSensorRead = 0;
+
+// Buzzer variables
+bool buzzerActive = false;
+unsigned long lastBeepToggleTime = 0;
+
+const float DETECTION_LIMIT = 30.0;
+const unsigned long BEEP_DURATION = 50;
+const unsigned long WIFI_TIMEOUT_MS = 15000;
+
+// Read ultrasonic sensor
+float getDistance() {
+
+  digitalWrite(TRIG, LOW);
+  delayMicroseconds(2);
+
+  digitalWrite(TRIG, HIGH);
+  delayMicroseconds(10);
+
+  digitalWrite(TRIG, LOW);
+
+  long duration = pulseIn(ECHO, HIGH, 30000);
+
+  if (duration == 0) {
+    return -1.0;
+  }
+
+  return (duration * 0.0343f) / 2.0f;
+}
+
+// Obstacle buzzer logic
+void updateBuzzer() {
+
+  unsigned long currentTime = millis();
+
+  if (distance < 0 || distance > DETECTION_LIMIT) {
+
+    if (buzzerActive) {
+      noTone(BUZZER);
+      buzzerActive = false;
+    }
+
+    return;
+  }
+
+  // Very close: continuous beep
+  if (distance <= 5.0f) {
+    tone(BUZZER, 2000);
+    buzzerActive = true;
+    return;
+  }
+
+  unsigned long beepInterval;
+
+  if (distance <= 15.0f) {
+    beepInterval = 80;
+  }
+  else if (distance <= 25.0f) {
+    beepInterval = 250;
+  }
+  else {
+    beepInterval = 500;
+  }
+
+  // Stop current beep
+  if (buzzerActive &&
+      currentTime - lastBeepToggleTime >= BEEP_DURATION) {
+
+    noTone(BUZZER);
+    buzzerActive = false;
+    lastBeepToggleTime = currentTime;
+  }
+
+  // Start next beep
+  if (!buzzerActive &&
+      currentTime - lastBeepToggleTime >= beepInterval) {
+
+    tone(BUZZER, 2000);
+    buzzerActive = true;
+    lastBeepToggleTime = currentTime;
+  }
+}
+
+// Connect WiFi
+void connectWiFi() {
+
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(ssid, password);
+
+  Serial.print("Connecting to WiFi");
+
+  unsigned long startAttempt = millis();
+
+  while (WiFi.status() != WL_CONNECTED &&
+         millis() - startAttempt < WIFI_TIMEOUT_MS) {
+
+    delay(500);
+    Serial.print(".");
+  }
+
+  if (WiFi.status() == WL_CONNECTED) {
+
+    Serial.println("\nWiFi Connected!");
+
+    Serial.print("ESP32 IP: ");
+    Serial.println(WiFi.localIP());
+
+  } else {
+
+    Serial.println("\nWiFi connection timed out!");
+  }
+}
+
+void setup() {
+
+  Serial.begin(115200);
+
+  // Pin setup
+  pinMode(SOS_BUTTON, INPUT_PULLUP);
+
+  pinMode(TRIG, OUTPUT);
+  pinMode(ECHO, INPUT);
+
+  pinMode(BUZZER, OUTPUT);
+  noTone(BUZZER);
+
+  // WiFi
+  connectWiFi();
+
+  // Home page
+  server.on("/", []() {
+
+    server.send(
+      200,
+      "text/plain",
+      "ESP32 Smart Glasses Running"
+    );
+
+  });
+
+  // Original Android app SOS communication
+  server.on("/check", []() {
+
+    if (sosPending) {
+
+      server.send(
+        200,
+        "text/plain",
+        "SOS RECEIVED"
+      );
+
+      Serial.println("SOS delivered to phone!");
+
+      sosPending = false;
+
+    } else {
+
+      server.send(
+        200,
+        "text/plain",
+        "NO SOS"
+      );
+    }
+
+  });
+
+  server.begin();
+
+  Serial.println("Server Started!");
+}
+
+void loop() {
+
+  server.handleClient();
+
+  // SOS button detection
+  bool buttonState = digitalRead(SOS_BUTTON);
+
+  if (lastButtonState == HIGH &&
+      buttonState == LOW &&
+      millis() - lastPressTime > 1000) {
+
+    lastPressTime = millis();
+
+    sosPending = true;
+
+    Serial.println("SOS BUTTON PRESSED!");
+  }
+
+  lastButtonState = buttonState;
+
+  // Ultrasonic sensor reading every 100 ms
+  if (millis() - lastSensorRead >= 100) {
+
+    lastSensorRead = millis();
+
+    distance = getDistance();
+
+    if (distance < 0) {
+
+      Serial.println("NO ECHO RECEIVED");
+
+    } else {
+
+      Serial.print("Distance: ");
+      Serial.print(distance, 1);
+      Serial.println(" cm");
+    }
+  }
+
+  // Buzzer control
+  updateBuzzer();
+
+  server.handleClient();
+}
